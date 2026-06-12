@@ -9,9 +9,10 @@ import re
 import threading
 import weakref
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator
 
 import tiktoken
 from loguru import logger
@@ -37,6 +38,59 @@ if TYPE_CHECKING:
 # MemoryStore — pure file I/O layer
 # ---------------------------------------------------------------------------
 
+MEMORY_OVERFLOW_THRESHOLD_CHARS = 4_000
+
+LIVING_FILE_TEMPLATES = {
+    "context": (
+        "# Assistant Context\n\n"
+        "Stable project, life, and operational context promoted out of hot memory.\n\n"
+        "## Promoted Entries\n"
+    ),
+    "preferences": (
+        "# Assistant Preferences\n\n"
+        "Stable communication, delivery, and formatting preferences promoted out of hot memory.\n\n"
+        "## Promoted Entries\n"
+    ),
+    "environment": (
+        "# Assistant Environment\n\n"
+        "Stable hardware, services, key paths, known failure patterns, and fixes.\n\n"
+        "## Promoted Entries\n"
+    ),
+}
+
+ISSUES_FIXES_LOG_TEMPLATE = (
+    "# Issues and Fixes Log\n\n"
+    "Stable recurring issues, root causes, and fixes promoted out of hot memory.\n"
+)
+
+VAULT_LOOKUP_MAP = (
+    "VAULT LOOKUP MAP:\n"
+    "System/Assistant/context.md     -> operations, stable life/project context\n"
+    "System/Assistant/preferences.md -> communication style, delivery and formatting rules\n"
+    "System/Assistant/environment.md -> hardware, services, key paths, known failure patterns\n"
+)
+
+MEMORY_GIT_TRACKED_FILES = [
+    "SOUL.md",
+    "USER.md",
+    "memory/MEMORY.md",
+    "memory/.dream_cursor",
+    "System/Assistant/context.md",
+    "System/Assistant/preferences.md",
+    "System/Assistant/environment.md",
+    "System/Assistant/logs/issues-fixes-log.md",
+]
+
+
+@dataclass(slots=True)
+class MemoryOverflowResult:
+    status: str
+    before_size: int
+    after_size: int
+    committed_sha: str | None = None
+    response: object | None = None
+
+
 class MemoryStore:
     """Pure file I/O for memory files: MEMORY.md, history.jsonl, SOUL.md, USER.md."""
 
@@ -58,19 +112,27 @@ class MemoryStore:
         self.legacy_history_file = self.memory_dir / "HISTORY.md"
         self.soul_file = workspace / "SOUL.md"
         self.user_file = workspace / "USER.md"
+        self.living_dir = workspace / "System" / "Assistant"
+        self.living_files = {
+            name: self.living_dir / f"{name}.md"
+            for name in LIVING_FILE_TEMPLATES
+        }
+        self.issues_fixes_log_file = self.living_dir / "logs" / "issues-fixes-log.md"
         self._cursor_file = self.memory_dir / ".cursor"
         self._dream_cursor_file = self.memory_dir / ".dream_cursor"
         self._corruption_logged = False  # rate-limit non-int cursor warning
         self._oversize_logged = False  # rate-limit oversized-entry warning
         self._append_lock = threading.Lock()  # serialize cursor allocation + append
-        self._git = GitStore(workspace, tracked_files=[
-            "SOUL.md", "USER.md", "memory/MEMORY.md", "memory/.dream_cursor",
-        ])
+        self._git = GitStore(workspace, tracked_files=self.git_tracked_files())
         self._maybe_migrate_legacy_history()
 
     @property
     def git(self) -> GitStore:
         return self._git
+
+    @classmethod
+    def git_tracked_files(cls) -> list[str]:
+        return list(MEMORY_GIT_TRACKED_FILES)
 
     # -- generic helpers -----------------------------------------------------
 
@@ -225,6 +287,57 @@ class MemoryStore:
 
     def write_user(self, content: str) -> None:
         self.user_file.write_text(content, encoding="utf-8")
+
+    # -- Obsidian-style vault scaffold ---------------------------------------
+
+    def ensure_vault_scaffold(self) -> list[str]:
+        """Create cold-memory folders and living files if missing."""
+        for dirname in ("Daily", "Work", "Personal", "People", "Inbox"):
+            (self.workspace / dirname).mkdir(parents=True, exist_ok=True)
+        self.living_dir.mkdir(parents=True, exist_ok=True)
+        self.issues_fixes_log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        added = self.ensure_living_files()
+        if not self.issues_fixes_log_file.exists():
+            self.issues_fixes_log_file.write_text(ISSUES_FIXES_LOG_TEMPLATE, encoding="utf-8")
+            added.append(str(self.issues_fixes_log_file.relative_to(self.workspace)))
+        return added
+
+    def ensure_living_files(self) -> list[str]:
+        """Create the core System/Assistant living files if missing."""
+        added: list[str] = []
+        for name, path in self.living_files.items():
+            if path.exists():
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(LIVING_FILE_TEMPLATES[name], encoding="utf-8")
+            added.append(str(path.relative_to(self.workspace)))
+        return added
+
+    def read_living(self, name: str) -> str:
+        """Read a named living file: context, preferences, or environment."""
+        path = self.living_files.get(name)
+        if path is None:
+            raise ValueError(f"Unknown living file: {name}")
+        return self.read_file(path)
+
+    def memory_size(self) -> int:
+        return len(self.read_memory())
+
+    def ensure_vault_lookup_map(self) -> bool:
+        """Append the cold-memory lookup map to USER.md if it is missing."""
+        content = self.read_user()
+        if "VAULT LOOKUP MAP:" in content:
+            return False
+
+        if content.strip():
+            updated = content.rstrip() + "\n\n" + VAULT_LOOKUP_MAP
+        else:
+            updated = VAULT_LOOKUP_MAP
+        if not updated.endswith("\n"):
+            updated += "\n"
+        self.write_user(updated)
+        return True
 
     # -- context injection (used by context.py) ------------------------------
 
@@ -473,7 +586,9 @@ class MemoryStore:
         from nanobot.agent.tools.apply_patch import ApplyPatchTool
         from nanobot.agent.tools.file_state import FileStates
         from nanobot.agent.tools.filesystem import EditFileTool, ReadFileTool, WriteFileTool
+        from nanobot.agent.tools.path_utils import resolve_workspace_path
         from nanobot.agent.tools.registry import ToolRegistry
+        from nanobot.security.workspace_policy import is_path_within
 
         tools = ToolRegistry()
         file_states = FileStates()
@@ -482,7 +597,45 @@ class MemoryStore:
         skills_dir.mkdir(parents=True, exist_ok=True)
 
         extra_read = [BUILTIN_SKILLS_DIR] if BUILTIN_SKILLS_DIR.exists() else None
-        editable_roots = [self.soul_file, self.user_file, skills_dir]
+        editable_files = {
+            path.resolve(strict=False)
+            for path in (self.memory_file, self.soul_file, self.user_file)
+        }
+        editable_dirs = {skills_dir.resolve(strict=False)}
+
+        def _resolve_dream_edit_path(tool: Any, path: str) -> Path:
+            resolved = resolve_workspace_path(path, tool._workspace, None)
+            normalized = resolved.resolve(strict=False)
+            if normalized in editable_files or any(
+                is_path_within(normalized, root) for root in editable_dirs
+            ):
+                return resolved
+            raise PermissionError(f"Path {path} is outside allowed Dream files")
+
+        def _resolve_dream_write_path(tool: Any, path: str) -> Path:
+            resolved = resolve_workspace_path(path, tool._workspace, None)
+            normalized = resolved.resolve(strict=False)
+            if any(is_path_within(normalized, root) for root in editable_dirs):
+                return resolved
+            raise PermissionError(f"Path {path} is outside allowed Dream write files")
+
+        class DreamEditFileTool(EditFileTool):
+            """Edit tool that enforces Dream's file allowlist directly."""
+
+            def _resolve(self, path: str) -> Path:
+                return _resolve_dream_edit_path(self, path)
+
+        class DreamApplyPatchTool(ApplyPatchTool):
+            """Patch tool that enforces Dream's file allowlist directly."""
+
+            def _resolve(self, path: str) -> Path:
+                return _resolve_dream_edit_path(self, path)
+
+        class DreamWriteFileTool(WriteFileTool):
+            """Write tool restricted to skill files for Dream runs."""
+
+            def _resolve(self, path: str) -> Path:
+                return _resolve_dream_write_path(self, path)
 
         tools.register(ReadFileTool(
             workspace=workspace,
@@ -490,21 +643,88 @@ class MemoryStore:
             extra_allowed_dirs=extra_read,
             file_states=file_states,
         ))
-        tools.register(EditFileTool(
+        tools.register(DreamEditFileTool(
             workspace=workspace,
-            allowed_dir=self.memory_dir,
-            extra_allowed_dirs=editable_roots,
+            allowed_dir=workspace,
             file_states=file_states,
         ))
-        tools.register(ApplyPatchTool(
+        tools.register(DreamApplyPatchTool(
             workspace=workspace,
-            allowed_dir=self.memory_dir,
-            extra_allowed_dirs=editable_roots,
+            allowed_dir=workspace,
             file_states=file_states,
         ))
-        tools.register(WriteFileTool(
+        tools.register(DreamWriteFileTool(
             workspace=workspace,
-            allowed_dir=skills_dir,
+            allowed_dir=workspace,
+            file_states=file_states,
+        ))
+        return tools
+
+    def build_overflow_prompt(
+        self,
+        *,
+        threshold: int = MEMORY_OVERFLOW_THRESHOLD_CHARS,
+    ) -> tuple[str, int] | None:
+        """Build the hot-memory overflow prompt, or return None when below threshold."""
+        memory = self.read_memory()
+        before_size = len(memory)
+        if before_size <= threshold:
+            return None
+
+        self.ensure_vault_scaffold()
+        self.ensure_vault_lookup_map()
+
+        template = render_template("agent/dream_overflow.md", strip=True)
+        living_paths = "\n".join(
+            f"- {path.relative_to(self.workspace)}"
+            for path in self.living_files.values()
+        )
+        prompt = (
+            f"{template}\n\n"
+            f"## Current hot memory size\n{before_size} chars\n\n"
+            "## Editable cold-memory files\n"
+            f"{living_paths}\n\n"
+            "## Current memory/MEMORY.md\n"
+            "```markdown\n"
+            f"{memory}\n"
+            "```"
+        )
+        return prompt, before_size
+
+    def build_overflow_tools(self):
+        """Build the restricted tool registry used by hot-memory overflow."""
+        from nanobot.agent.tools.file_state import FileStates
+        from nanobot.agent.tools.filesystem import EditFileTool, ReadFileTool
+        from nanobot.agent.tools.path_utils import resolve_workspace_path
+        from nanobot.agent.tools.registry import ToolRegistry
+
+        editable_files = {
+            path.resolve(strict=False)
+            for path in (self.memory_file, self.user_file, *self.living_files.values())
+        }
+
+        class OverflowEditFileTool(EditFileTool):
+            """Edit tool that enforces the overflow file allowlist directly."""
+
+            def _resolve(self, path: str) -> Path:
+                resolved = resolve_workspace_path(path, self._workspace, None)
+                if resolved.resolve(strict=False) not in editable_files:
+                    raise PermissionError(
+                        f"Path {path} is outside allowed overflow files"
+                    )
+                return resolved
+
+        tools = ToolRegistry()
+        file_states = FileStates()
+
+        tools.register(ReadFileTool(
+            workspace=self.workspace,
+            allowed_dir=self.workspace,
+            file_states=file_states,
+        ))
+        tools.register(OverflowEditFileTool(
+            workspace=self.workspace,
+            allowed_dir=self.workspace,
             file_states=file_states,
         ))
         return tools
@@ -585,6 +805,84 @@ class MemoryStore:
                 logger.debug("Pruned old dream session: {}", path.stem)
             except OSError:
                 logger.warning("Failed to prune dream session {}", path)
+
+
+async def run_memory_overflow(
+    store: MemoryStore,
+    process_direct: Callable[..., Awaitable[object | None]],
+    *,
+    threshold: int = MEMORY_OVERFLOW_THRESHOLD_CHARS,
+    on_progress: Callable[..., Awaitable[None]] | None = None,
+) -> MemoryOverflowResult:
+    """Promote stable hot-memory entries to cold living files when MEMORY.md is large."""
+    before_size = store.memory_size()
+    if before_size <= threshold:
+        logger.info(
+            "Dream overflow idle: memory/MEMORY.md size {} <= {} chars",
+            before_size,
+            threshold,
+        )
+        return MemoryOverflowResult(
+            status="idle",
+            before_size=before_size,
+            after_size=before_size,
+        )
+
+    resp: object | None = None
+    status = "failed"
+    committed_sha: str | None = None
+    should_commit = True
+    try:
+        result = store.build_overflow_prompt(threshold=threshold)
+        if result is None:
+            after_size = store.memory_size()
+            status = "idle"
+            should_commit = False
+            return MemoryOverflowResult(
+                status="idle",
+                before_size=before_size,
+                after_size=after_size,
+            )
+        prompt, before_size = result
+        logger.info("Dream overflow starting: memory/MEMORY.md size {}", before_size)
+
+        kwargs: dict[str, Any] = {
+            "session_key": f"dream:overflow-{datetime.now():%Y%m%d-%H%M%S}",
+            "ephemeral": True,
+            "tools": store.build_overflow_tools(),
+        }
+        if on_progress is not None:
+            kwargs["on_progress"] = on_progress
+
+        resp = await process_direct(prompt, **kwargs)
+        status = "completed" if store.dream_run_completed(resp) else "incomplete"
+    except Exception:
+        logger.exception("Dream overflow failed")
+        status = "failed"
+    finally:
+        after_size = store.memory_size()
+        logger.info(
+            "Dream overflow {}: memory/MEMORY.md size {} -> {} chars",
+            status,
+            before_size,
+            after_size,
+        )
+        if should_commit and store.git.is_initialized():
+            msg = store.build_dream_commit_message(
+                "dream-overflow: hot memory promotion",
+                resp,
+            )
+            committed_sha = store.git.auto_commit(msg)
+            if committed_sha:
+                logger.info("Dream overflow commit: {}", committed_sha)
+
+    return MemoryOverflowResult(
+        status=status,
+        before_size=before_size,
+        after_size=after_size,
+        committed_sha=committed_sha,
+        response=resp,
+    )
 
 
 # ---------------------------------------------------------------------------

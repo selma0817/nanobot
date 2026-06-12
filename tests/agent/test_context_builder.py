@@ -146,6 +146,17 @@ class TestLoadBootstrapFiles:
         assert "TOOLS.md" not in result
         assert "workspace tool notes" not in result
 
+    def test_system_assistant_files_are_not_bootstrapped(self, tmp_path):
+        living_dir = tmp_path / "System" / "Assistant"
+        living_dir.mkdir(parents=True)
+        (living_dir / "context.md").write_text("cold context fact", encoding="utf-8")
+
+        builder = _builder(tmp_path)
+        prompt = builder.build_system_prompt()
+
+        assert "System/Assistant/context.md" not in ContextBuilder.BOOTSTRAP_FILES
+        assert "cold context fact" not in prompt
+
     def test_utf8_content(self, tmp_path):
         (tmp_path / "AGENTS.md").write_text("用中文回复", encoding="utf-8")
         builder = _builder(tmp_path)

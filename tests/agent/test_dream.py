@@ -111,6 +111,120 @@ class TestDreamTools:
             "write_file",
         }
 
+    async def test_dream_tools_block_internal_memory_and_unrelated_workspace_edits(self, store):
+        store.write_memory("# Memory\nkeep")
+        store.write_soul("# Soul\nkeep")
+        store.write_user("# User\nkeep")
+        store.history_file.write_text("history", encoding="utf-8")
+        store._dream_cursor_file.write_text("1", encoding="utf-8")
+        (store.workspace / "AGENTS.md").write_text("agents", encoding="utf-8")
+        tools = store.build_dream_tools()
+
+        edit_file = tools.get("edit_file")
+        write_file = tools.get("write_file")
+        assert edit_file is not None
+        assert write_file is not None
+
+        memory_result = await edit_file.execute(
+            path="memory/MEMORY.md",
+            old_text="keep",
+            new_text="changed",
+        )
+        soul_result = await edit_file.execute(
+            path="SOUL.md",
+            old_text="keep",
+            new_text="changed",
+        )
+        user_result = await edit_file.execute(
+            path="USER.md",
+            old_text="keep",
+            new_text="changed",
+        )
+        history_result = await edit_file.execute(
+            path="memory/history.jsonl",
+            old_text="history",
+            new_text="changed",
+        )
+        cursor_result = await edit_file.execute(
+            path="memory/.dream_cursor",
+            old_text="1",
+            new_text="2",
+        )
+        agents_result = await edit_file.execute(
+            path="AGENTS.md",
+            old_text="agents",
+            new_text="changed",
+        )
+        skill_result = await write_file.execute(
+            path="skills/example/SKILL.md",
+            content="# Example\n",
+        )
+        root_write_result = await write_file.execute(
+            path="AGENTS.md",
+            content="changed",
+        )
+
+        assert "Successfully edited" in memory_result
+        assert "Successfully edited" in soul_result
+        assert "Successfully edited" in user_result
+        assert "outside allowed Dream files" in history_result
+        assert "outside allowed Dream files" in cursor_result
+        assert "outside allowed Dream files" in agents_result
+        assert "Successfully wrote" in skill_result
+        assert "outside allowed Dream write files" in root_write_result
+        assert store.history_file.read_text(encoding="utf-8") == "history"
+        assert store._dream_cursor_file.read_text(encoding="utf-8") == "1"
+        assert (store.workspace / "AGENTS.md").read_text(encoding="utf-8") == "agents"
+
+    async def test_overflow_tools_do_not_allow_soul_edits(self, store):
+        store.write_soul("# Soul\nkeep this")
+        tools = store.build_overflow_tools()
+
+        assert set(tools.tool_names) == {"edit_file", "read_file"}
+
+        edit_file = tools.get("edit_file")
+        assert edit_file is not None
+        result = await edit_file.execute(
+            path="SOUL.md",
+            old_text="keep this",
+            new_text="changed",
+        )
+
+        assert "outside allowed overflow files" in result
+        assert store.read_soul() == "# Soul\nkeep this"
+
+    async def test_overflow_tools_only_allow_specific_hot_memory_file(self, store):
+        store.write_memory("# Memory\nmoveable")
+        store.history_file.write_text("history", encoding="utf-8")
+        store._dream_cursor_file.write_text("1", encoding="utf-8")
+        tools = store.build_overflow_tools()
+
+        edit_file = tools.get("edit_file")
+        assert edit_file is not None
+
+        memory_result = await edit_file.execute(
+            path="memory/MEMORY.md",
+            old_text="moveable",
+            new_text="promoted",
+        )
+        history_result = await edit_file.execute(
+            path="memory/history.jsonl",
+            old_text="history",
+            new_text="changed",
+        )
+        cursor_result = await edit_file.execute(
+            path="memory/.dream_cursor",
+            old_text="1",
+            new_text="2",
+        )
+
+        assert "Successfully edited" in memory_result
+        assert "outside allowed overflow files" in history_result
+        assert "outside allowed overflow files" in cursor_result
+        assert store.read_memory() == "# Memory\npromoted"
+        assert store.history_file.read_text(encoding="utf-8") == "history"
+        assert store._dream_cursor_file.read_text(encoding="utf-8") == "1"
+
 
 class TestEphemeralDirect:
     """Tests for the ephemeral flag that skips history.jsonl writes for Dream."""

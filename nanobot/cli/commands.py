@@ -1081,7 +1081,11 @@ def _run_gateway(
 
         # Dream is an internal job — run directly, not through the agent loop.
         if job.name == "dream":
-            from nanobot.agent.memory import MemoryStore
+            from nanobot.agent.memory import (
+                MEMORY_OVERFLOW_THRESHOLD_CHARS,
+                MemoryStore,
+                run_memory_overflow,
+            )
 
             dream_session_key = MemoryStore.dream_session_key
             build_dream_commit_message = MemoryStore.build_dream_commit_message
@@ -1089,10 +1093,17 @@ def _run_gateway(
 
             store = agent.context.memory
             resp = None
+            dream_completed = False
             try:
                 result = store.build_dream_prompt()
                 if result is None:
                     logger.info("Dream: nothing to process")
+                    if store.memory_size() > MEMORY_OVERFLOW_THRESHOLD_CHARS:
+                        await run_memory_overflow(
+                            store,
+                            agent.process_direct,
+                            on_progress=_silent,
+                        )
                     return None
                 prompt, last_cursor = result
                 key = dream_session_key()
@@ -1105,6 +1116,7 @@ def _run_gateway(
                 )
                 if MemoryStore.dream_run_completed(resp):
                     store.set_last_dream_cursor(last_cursor)
+                    dream_completed = True
                     logger.info("Dream cron job completed, cursor advanced to {}", last_cursor)
                 else:
                     logger.warning(
@@ -1128,6 +1140,12 @@ def _run_gateway(
                     sha = store.git.auto_commit(msg)
                     if sha:
                         logger.info("Dream commit: {}", sha)
+                if dream_completed:
+                    await run_memory_overflow(
+                        store,
+                        agent.process_direct,
+                        on_progress=_silent,
+                    )
                 store.compact_history()
                 prune_dream_sessions(agent.sessions.sessions_dir)
             return None

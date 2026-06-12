@@ -5,7 +5,7 @@ from datetime import datetime
 
 import pytest
 
-from nanobot.agent.memory import _HISTORY_ENTRY_HARD_CAP, MemoryStore
+from nanobot.agent.memory import _HISTORY_ENTRY_HARD_CAP, MemoryStore, run_memory_overflow
 
 
 @pytest.fixture
@@ -43,6 +43,50 @@ class TestMemoryStoreBasicIO:
         ctx = store.get_memory_context()
         assert "Long-term Memory" in ctx
         assert "important fact" in ctx
+
+
+class TestVaultScaffold:
+    def test_ensure_vault_scaffold_creates_living_files_idempotently(self, store):
+        first = store.ensure_vault_scaffold()
+        second = store.ensure_vault_scaffold()
+
+        assert "System/Assistant/context.md" in first
+        assert "System/Assistant/preferences.md" in first
+        assert "System/Assistant/environment.md" in first
+        assert "System/Assistant/logs/issues-fixes-log.md" in first
+        assert second == []
+        assert (store.workspace / "Daily").is_dir()
+        assert (store.workspace / "Work").is_dir()
+        assert (store.workspace / "Personal").is_dir()
+        assert (store.workspace / "People").is_dir()
+        assert (store.workspace / "Inbox").is_dir()
+        assert "Promoted Entries" in store.read_living("context")
+
+    def test_ensure_vault_lookup_map_is_idempotent(self, store):
+        store.write_user("# User\n")
+
+        assert store.ensure_vault_lookup_map() is True
+        once = store.read_user()
+        assert "VAULT LOOKUP MAP:" in once
+        assert "System/Assistant/context.md" in once
+
+        assert store.ensure_vault_lookup_map() is False
+        assert store.read_user() == once
+
+    async def test_memory_overflow_below_threshold_is_idle(self, store):
+        store.write_memory("short hot memory")
+        store.write_user("# User\n")
+
+        async def fail_process_direct(*_args, **_kwargs):
+            raise AssertionError("overflow runner should not call process_direct")
+
+        result = await run_memory_overflow(store, fail_process_direct)
+
+        assert result.status == "idle"
+        assert result.before_size == len("short hot memory")
+        assert result.after_size == len("short hot memory")
+        assert store.read_user() == "# User\n"
+        assert not (store.workspace / "System").exists()
 
 
 class TestHistoryWithCursor:

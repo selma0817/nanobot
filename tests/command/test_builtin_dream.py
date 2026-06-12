@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from nanobot.agent.memory import MEMORY_OVERFLOW_THRESHOLD_CHARS, MemoryStore
 from nanobot.bus.events import InboundMessage
-from nanobot.command.builtin import cmd_dream_log, cmd_dream_restore
+from nanobot.command.builtin import cmd_dream, cmd_dream_log, cmd_dream_restore
 from nanobot.command.router import CommandContext
 from nanobot.utils.gitstore import CommitInfo
 
@@ -51,6 +53,94 @@ def _make_ctx(raw: str, git: _FakeGit, *, args: str = "", last_dream_cursor: int
     store = _FakeStore(git, last_dream_cursor=last_dream_cursor)
     loop = SimpleNamespace(consolidator=SimpleNamespace(store=store))
     return CommandContext(msg=msg, session=None, key=msg.session_key, raw=raw, args=args, loop=loop)
+
+
+class _CaptureBus:
+    def __init__(self) -> None:
+        self.outbound = []
+
+    async def publish_outbound(self, msg):
+        self.outbound.append(msg)
+
+
+def _make_dream_ctx(store: MemoryStore, sessions_dir) -> tuple[CommandContext, _CaptureBus, AsyncMock]:
+    msg = InboundMessage(channel="cli", sender_id="u1", chat_id="direct", content="/dream")
+    bus = _CaptureBus()
+    process_direct = AsyncMock()
+    loop = SimpleNamespace(
+        bus=bus,
+        context=SimpleNamespace(memory=store, timezone=None),
+        process_direct=process_direct,
+        sessions=SimpleNamespace(sessions_dir=sessions_dir),
+    )
+    return CommandContext(msg=msg, session=None, key=msg.session_key, raw="/dream", loop=loop), bus, process_direct
+
+
+async def _run_background_dream(ctx: CommandContext, monkeypatch) -> None:
+    import asyncio
+
+    import nanobot.command.builtin as builtin
+
+    tasks = []
+    original_create_task = asyncio.create_task
+
+    def capture_task(coro):
+        task = original_create_task(coro)
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(builtin.asyncio, "create_task", capture_task)
+    out = await cmd_dream(ctx)
+    assert out.content == "Dreaming..."
+    assert len(tasks) == 1
+    await tasks[0]
+
+
+@pytest.mark.asyncio
+async def test_dream_no_history_oversized_memory_invokes_overflow(tmp_path, monkeypatch) -> None:
+    import nanobot.agent.memory as memory_module
+
+    store = MemoryStore(tmp_path)
+    store.write_memory("x" * (MEMORY_OVERFLOW_THRESHOLD_CHARS + 1))
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    ctx, bus, process_direct = _make_dream_ctx(store, sessions_dir)
+    calls = []
+
+    async def fake_overflow(store_arg, process_direct_arg, **_kwargs):
+        calls.append((store_arg, process_direct_arg))
+        return SimpleNamespace(status="completed", committed_sha=None)
+
+    monkeypatch.setattr(memory_module, "run_memory_overflow", fake_overflow)
+
+    await _run_background_dream(ctx, monkeypatch)
+
+    assert calls == [(store, process_direct)]
+    process_direct.assert_not_awaited()
+    assert [msg.content for msg in bus.outbound] == [
+        "Dream: nothing to process; overflow completed."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dream_no_history_small_memory_keeps_noop_without_overflow(tmp_path, monkeypatch) -> None:
+    import nanobot.agent.memory as memory_module
+
+    store = MemoryStore(tmp_path)
+    store.write_memory("small")
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    ctx, bus, process_direct = _make_dream_ctx(store, sessions_dir)
+
+    async def fail_overflow(*_args, **_kwargs):
+        raise AssertionError("overflow should not run below threshold")
+
+    monkeypatch.setattr(memory_module, "run_memory_overflow", fail_overflow)
+
+    await _run_background_dream(ctx, monkeypatch)
+
+    process_direct.assert_not_awaited()
+    assert [msg.content for msg in bus.outbound] == ["Dream: nothing to process."]
 
 
 @pytest.mark.asyncio

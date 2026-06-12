@@ -602,6 +602,12 @@ def sync_workspace_templates(workspace: Path, silent: bool = False) -> list[str]
     _write(tpl / "memory" / "MEMORY.md", workspace / "memory" / "MEMORY.md")
     _write(None, workspace / "memory" / "history.jsonl")
     (workspace / "skills").mkdir(exist_ok=True)
+    try:
+        from nanobot.agent.memory import MemoryStore
+
+        added.extend(MemoryStore(workspace).ensure_vault_scaffold())
+    except Exception:
+        logger.exception("Failed to initialize vault scaffold for {}", workspace)
 
     if added and not silent:
         from rich.console import Console
@@ -611,15 +617,12 @@ def sync_workspace_templates(workspace: Path, silent: bool = False) -> list[str]
 
     # Initialize git for memory version control
     try:
+        from nanobot.agent.memory import MemoryStore
         from nanobot.utils.gitstore import GitStore
 
         gs = GitStore(
             workspace,
-            tracked_files=[
-                "SOUL.md",
-                "USER.md",
-                "memory/MEMORY.md",
-            ],
+            tracked_files=MemoryStore.git_tracked_files(),
         )
         gs.init()
     except Exception:
