@@ -5,7 +5,15 @@ from datetime import datetime
 
 import pytest
 
-from nanobot.agent.memory import _HISTORY_ENTRY_HARD_CAP, MemoryStore
+from nanobot.agent.memory import (
+    _HISTORY_ENTRY_HARD_CAP,
+    LIVING_FILE_PROMPT_CHAR_LIMIT,
+    PROMOTED_ENTRIES_ANCHOR,
+    SUPERSEDED_ENTRIES_ANCHOR,
+    SUPERSEDED_ENTRIES_HEADING,
+    MemoryStore,
+    run_memory_overflow,
+)
 
 
 @pytest.fixture
@@ -43,6 +51,140 @@ class TestMemoryStoreBasicIO:
         ctx = store.get_memory_context()
         assert "Long-term Memory" in ctx
         assert "important fact" in ctx
+
+
+class TestVaultScaffold:
+    def test_ensure_vault_scaffold_creates_living_files_idempotently(self, store):
+        first = store.ensure_vault_scaffold()
+        second = store.ensure_vault_scaffold()
+
+        assert "System/Assistant/context.md" in first
+        assert "System/Assistant/preferences.md" in first
+        assert "System/Assistant/environment.md" in first
+        assert "System/Assistant/logs/issues-fixes-log.md" in first
+        assert second == []
+        assert (store.workspace / "Daily").is_dir()
+        assert (store.workspace / "Work").is_dir()
+        assert (store.workspace / "Personal").is_dir()
+        assert (store.workspace / "People").is_dir()
+        assert (store.workspace / "Inbox").is_dir()
+        assert "Promoted Entries" in store.read_living("context")
+        for name in ("context", "preferences", "environment"):
+            content = store.read_living(name)
+            assert PROMOTED_ENTRIES_ANCHOR in content
+            assert SUPERSEDED_ENTRIES_HEADING in content
+            assert SUPERSEDED_ENTRIES_ANCHOR in content
+
+    def test_ensure_living_files_adds_superseded_section_idempotently(self, store):
+        context_path = store.living_files["context"]
+        context_path.parent.mkdir(parents=True)
+        context_path.write_text(
+            "# Assistant Context\n\n## Promoted Entries\n- keep existing vault content\n",
+            encoding="utf-8",
+        )
+
+        first = store.ensure_living_files()
+        once = context_path.read_text(encoding="utf-8")
+        second = store.ensure_living_files()
+
+        assert "System/Assistant/context.md" in first
+        assert second == []
+        assert "- keep existing vault content" in once
+        assert PROMOTED_ENTRIES_ANCHOR in once
+        assert SUPERSEDED_ENTRIES_HEADING in once
+        assert SUPERSEDED_ENTRIES_ANCHOR in once
+
+    def test_ensure_vault_lookup_map_is_idempotent(self, store):
+        store.write_user("# User\n")
+
+        assert store.ensure_vault_lookup_map() is True
+        once = store.read_user()
+        assert "VAULT LOOKUP MAP:" in once
+        assert "System/Assistant/context.md" in once
+
+        assert store.ensure_vault_lookup_map() is False
+        assert store.read_user() == once
+
+    async def test_memory_overflow_below_threshold_is_idle(self, store):
+        store.write_memory("short hot memory")
+        store.write_user("# User\n")
+
+        async def fail_process_direct(*_args, **_kwargs):
+            raise AssertionError("overflow runner should not call process_direct")
+
+        result = await run_memory_overflow(store, fail_process_direct)
+
+        assert result.status == "idle"
+        assert result.before_size == len("short hot memory")
+        assert result.after_size == len("short hot memory")
+        assert store.read_user() == "# User\n"
+        assert not (store.workspace / "System").exists()
+
+
+class TestOverflowPrompt:
+    def test_includes_capped_current_living_file_contents(self, store):
+        store.ensure_vault_scaffold()
+        store.write_memory("hot memory\n" + ("x" * 4_100))
+        store.living_files["context"].write_text(
+            "# Assistant Context\n\ncontext unique stable fact\n",
+            encoding="utf-8",
+        )
+        store.living_files["preferences"].write_text(
+            "# Assistant Preferences\n\npreferences unique stable preference\n",
+            encoding="utf-8",
+        )
+        store.living_files["environment"].write_text(
+            "# Assistant Environment\n\nenvironment unique stable path\n",
+            encoding="utf-8",
+        )
+
+        result = store.build_overflow_prompt()
+
+        assert result is not None
+        prompt, _ = result
+        assert "## Current living file contents" in prompt
+        assert "Each file is shown with a 6000-character cap." in prompt
+        assert "### System/Assistant/context.md" in prompt
+        assert "context unique stable fact" in prompt
+        assert "### System/Assistant/preferences.md" in prompt
+        assert "preferences unique stable preference" in prompt
+        assert "### System/Assistant/environment.md" in prompt
+        assert "environment unique stable path" in prompt
+
+    def test_long_living_file_contents_are_truncated_with_notice(self, store):
+        store.ensure_vault_scaffold()
+        store.write_memory("hot memory\n" + ("x" * 4_100))
+        hidden_tail = "hidden tail beyond visible excerpt"
+        full_context = (
+            ("a" * LIVING_FILE_PROMPT_CHAR_LIMIT)
+            + hidden_tail
+            + "\n\n## Promoted Entries\n"
+            + PROMOTED_ENTRIES_ANCHOR
+            + "\n\n"
+            + SUPERSEDED_ENTRIES_HEADING
+            + "\n"
+            + SUPERSEDED_ENTRIES_ANCHOR
+            + "\n"
+        )
+        store.living_files["context"].write_text(full_context, encoding="utf-8")
+
+        result = store.build_overflow_prompt()
+
+        assert result is not None
+        prompt, _ = result
+        assert "a" * LIVING_FILE_PROMPT_CHAR_LIMIT in prompt
+        assert "a" * (LIVING_FILE_PROMPT_CHAR_LIMIT + 1) not in prompt
+        assert hidden_tail not in prompt
+        assert (
+            "[TRUNCATED: showing first 6000 of "
+        ) in prompt
+        assert (
+            "System/Assistant/context.md."
+        ) in prompt
+        assert (
+            "call read_file on System/Assistant/context.md before editing it"
+            in prompt
+        )
 
 
 class TestHistoryWithCursor:

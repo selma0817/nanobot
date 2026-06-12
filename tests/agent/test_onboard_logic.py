@@ -374,6 +374,22 @@ class TestSyncWorkspaceTemplates:
 
         assert (workspace / "memory").exists() or (workspace / "skills").exists()
 
+    def test_creates_vault_scaffold(self, tmp_path):
+        """Should create cold-memory vault scaffold for fresh workspaces."""
+        workspace = tmp_path / "workspace"
+
+        sync_workspace_templates(workspace, silent=True)
+
+        assert (workspace / "System" / "Assistant" / "context.md").exists()
+        assert (workspace / "System" / "Assistant" / "preferences.md").exists()
+        assert (workspace / "System" / "Assistant" / "environment.md").exists()
+        assert (workspace / "System" / "Assistant" / "logs" / "issues-fixes-log.md").exists()
+        assert (workspace / "Daily").is_dir()
+        assert (workspace / "Work").is_dir()
+        assert (workspace / "Personal").is_dir()
+        assert (workspace / "People").is_dir()
+        assert (workspace / "Inbox").is_dir()
+
     def test_returns_list_of_added_files(self, tmp_path):
         """Should return list of relative paths for added files."""
         workspace = tmp_path / "workspace"

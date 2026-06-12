@@ -311,7 +311,11 @@ async def cmd_dream(ctx: CommandContext) -> OutboundMessage:
     msg = ctx.msg
 
     async def _run_dream():
-        from nanobot.agent.memory import MemoryStore
+        from nanobot.agent.memory import (
+            MEMORY_OVERFLOW_THRESHOLD_CHARS,
+            MemoryStore,
+            run_memory_overflow,
+        )
 
         dream_session_key = MemoryStore.dream_session_key
         build_dream_commit_message = MemoryStore.build_dream_commit_message
@@ -320,32 +324,41 @@ async def cmd_dream(ctx: CommandContext) -> OutboundMessage:
         store = loop.context.memory
         content = ""
         resp = None
+        dream_completed = False
         t0 = time.monotonic()
         try:
             result = store.build_dream_prompt()
             if result is None:
-                await loop.bus.publish_outbound(OutboundMessage(
-                    channel=msg.channel, chat_id=msg.chat_id,
-                    content="Dream: nothing to process.",
-                ))
-                return
-            prompt, last_cursor = result
-            key = dream_session_key()
-            resp = await loop.process_direct(
-                prompt,
-                session_key=key,
-                ephemeral=True,
-                tools=store.build_dream_tools(),
-            )
-            elapsed = time.monotonic() - t0
-            if MemoryStore.dream_run_completed(resp):
-                store.set_last_dream_cursor(last_cursor)
-                content = f"Dream completed in {elapsed:.1f}s."
+                if store.memory_size() > MEMORY_OVERFLOW_THRESHOLD_CHARS:
+                    overflow = await run_memory_overflow(store, loop.process_direct)
+                    content = f"Dream: nothing to process; overflow {overflow.status}."
+                    if overflow.committed_sha:
+                        content += f" (overflow commit {overflow.committed_sha})"
+                else:
+                    await loop.bus.publish_outbound(OutboundMessage(
+                        channel=msg.channel, chat_id=msg.chat_id,
+                        content="Dream: nothing to process.",
+                    ))
+                    return
             else:
-                content = (
-                    f"Dream did not complete after {elapsed:.1f}s; "
-                    "memory cursor was not advanced."
+                prompt, last_cursor = result
+                key = dream_session_key()
+                resp = await loop.process_direct(
+                    prompt,
+                    session_key=key,
+                    ephemeral=True,
+                    tools=store.build_dream_tools(),
                 )
+                elapsed = time.monotonic() - t0
+                if MemoryStore.dream_run_completed(resp):
+                    store.set_last_dream_cursor(last_cursor)
+                    dream_completed = True
+                    content = f"Dream completed in {elapsed:.1f}s."
+                else:
+                    content = (
+                        f"Dream did not complete after {elapsed:.1f}s; "
+                        "memory cursor was not advanced."
+                    )
         except Exception as e:
             elapsed = time.monotonic() - t0
             content = f"Dream failed after {elapsed:.1f}s: {e}"
@@ -362,6 +375,10 @@ async def cmd_dream(ctx: CommandContext) -> OutboundMessage:
                 sha = store.git.auto_commit(commit_msg)
                 if sha:
                     content += f" (commit {sha})"
+            if dream_completed:
+                overflow = await run_memory_overflow(store, loop.process_direct)
+                if overflow.committed_sha:
+                    content += f" (overflow commit {overflow.committed_sha})"
             store.compact_history()
             prune_dream_sessions(loop.sessions.sessions_dir)
         await loop.bus.publish_outbound(OutboundMessage(

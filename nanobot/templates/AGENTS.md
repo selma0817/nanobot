@@ -4,6 +4,14 @@
 
 Use this file for project-specific preferences, recurring workflow conventions, and instructions you want the agent to remember for this workspace. Keep durable facts about the user in `USER.md`, personality/style guidance in `SOUL.md`, and long-term memory in `memory/MEMORY.md`.
 
+## Memory & vault discipline
+
+- Hot memory is already in context through `USER.md`, `SOUL.md`, and `memory/MEMORY.md`.
+- For deeper stable reference, consult the VAULT LOOKUP MAP in `USER.md` and read `System/Assistant/*.md` on demand.
+- Do not guess cold memory; use `read_file` before relying on it.
+- Never delete vault content without explicit user confirmation.
+- Do not implement daily-note automation, morning briefings, calendar sync, or Todoist workflows unless the user explicitly asks for that later.
+
 ## Scheduled Reminders
 
 - Before scheduling reminders, check available skills and follow skill guidance first.
