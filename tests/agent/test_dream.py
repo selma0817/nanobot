@@ -195,6 +195,9 @@ class TestDreamTools:
 
     async def test_overflow_tools_only_allow_specific_hot_memory_file(self, store):
         store.write_memory("# Memory\nmoveable")
+        store.write_user("# User\nlookup map")
+        store.ensure_vault_scaffold()
+        store.living_files["context"].write_text("# Context\nliving entry", encoding="utf-8")
         store.history_file.write_text("history", encoding="utf-8")
         store._dream_cursor_file.write_text("1", encoding="utf-8")
         tools = store.build_overflow_tools()
@@ -206,6 +209,21 @@ class TestDreamTools:
             path="memory/MEMORY.md",
             old_text="moveable",
             new_text="promoted",
+        )
+        user_result = await edit_file.execute(
+            path="USER.md",
+            old_text="lookup map",
+            new_text="lookup map updated",
+        )
+        living_result = await edit_file.execute(
+            path="System/Assistant/context.md",
+            old_text="living entry",
+            new_text="promoted living entry",
+        )
+        log_result = await edit_file.execute(
+            path="System/Assistant/logs/issues-fixes-log.md",
+            old_text="Stable recurring issues",
+            new_text="changed",
         )
         history_result = await edit_file.execute(
             path="memory/history.jsonl",
@@ -219,9 +237,14 @@ class TestDreamTools:
         )
 
         assert "Successfully edited" in memory_result
+        assert "Successfully edited" in user_result
+        assert "Successfully edited" in living_result
+        assert "outside allowed overflow files" in log_result
         assert "outside allowed overflow files" in history_result
         assert "outside allowed overflow files" in cursor_result
         assert store.read_memory() == "# Memory\npromoted"
+        assert store.read_user() == "# User\nlookup map updated"
+        assert store.read_living("context") == "# Context\npromoted living entry"
         assert store.history_file.read_text(encoding="utf-8") == "history"
         assert store._dream_cursor_file.read_text(encoding="utf-8") == "1"
 

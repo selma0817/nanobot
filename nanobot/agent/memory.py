@@ -39,22 +39,36 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 MEMORY_OVERFLOW_THRESHOLD_CHARS = 4_000
+LIVING_FILE_PROMPT_CHAR_LIMIT = 6_000
+PROMOTED_ENTRIES_HEADING = "## Promoted Entries"
+PROMOTED_ENTRIES_ANCHOR = "<!-- promoted entries below -->"
+SUPERSEDED_ENTRIES_HEADING = "## Superseded"
+SUPERSEDED_ENTRIES_ANCHOR = "<!-- superseded entries below -->"
 
 LIVING_FILE_TEMPLATES = {
     "context": (
         "# Assistant Context\n\n"
         "Stable project, life, and operational context promoted out of hot memory.\n\n"
-        "## Promoted Entries\n"
+        f"{PROMOTED_ENTRIES_HEADING}\n"
+        f"{PROMOTED_ENTRIES_ANCHOR}\n\n"
+        f"{SUPERSEDED_ENTRIES_HEADING}\n"
+        f"{SUPERSEDED_ENTRIES_ANCHOR}\n"
     ),
     "preferences": (
         "# Assistant Preferences\n\n"
         "Stable communication, delivery, and formatting preferences promoted out of hot memory.\n\n"
-        "## Promoted Entries\n"
+        f"{PROMOTED_ENTRIES_HEADING}\n"
+        f"{PROMOTED_ENTRIES_ANCHOR}\n\n"
+        f"{SUPERSEDED_ENTRIES_HEADING}\n"
+        f"{SUPERSEDED_ENTRIES_ANCHOR}\n"
     ),
     "environment": (
         "# Assistant Environment\n\n"
         "Stable hardware, services, key paths, known failure patterns, and fixes.\n\n"
-        "## Promoted Entries\n"
+        f"{PROMOTED_ENTRIES_HEADING}\n"
+        f"{PROMOTED_ENTRIES_ANCHOR}\n\n"
+        f"{SUPERSEDED_ENTRIES_HEADING}\n"
+        f"{SUPERSEDED_ENTRIES_ANCHOR}\n"
     ),
 }
 
@@ -304,15 +318,81 @@ class MemoryStore:
         return added
 
     def ensure_living_files(self) -> list[str]:
-        """Create the core System/Assistant living files if missing."""
+        """Create or minimally normalize the core System/Assistant living files."""
         added: list[str] = []
         for name, path in self.living_files.items():
             if path.exists():
+                content = self.read_file(path)
+                normalized = self._normalize_living_file_content(content)
+                if normalized != content:
+                    path.write_text(normalized, encoding="utf-8")
+                    added.append(str(path.relative_to(self.workspace)))
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(LIVING_FILE_TEMPLATES[name], encoding="utf-8")
             added.append(str(path.relative_to(self.workspace)))
         return added
+
+    @classmethod
+    def _normalize_living_file_content(cls, content: str) -> str:
+        """Add required anchors/sections without rewriting existing entries."""
+        updated = content
+        if PROMOTED_ENTRIES_HEADING not in updated:
+            updated = cls._append_living_file_section(
+                updated,
+                PROMOTED_ENTRIES_HEADING,
+                PROMOTED_ENTRIES_ANCHOR,
+            )
+        elif PROMOTED_ENTRIES_ANCHOR not in updated:
+            updated = cls._insert_living_file_anchor_after_heading(
+                updated,
+                PROMOTED_ENTRIES_HEADING,
+                PROMOTED_ENTRIES_ANCHOR,
+            )
+
+        if SUPERSEDED_ENTRIES_HEADING not in updated:
+            updated = cls._append_living_file_section(
+                updated,
+                SUPERSEDED_ENTRIES_HEADING,
+                SUPERSEDED_ENTRIES_ANCHOR,
+            )
+        elif SUPERSEDED_ENTRIES_ANCHOR not in updated:
+            updated = cls._insert_living_file_anchor_after_heading(
+                updated,
+                SUPERSEDED_ENTRIES_HEADING,
+                SUPERSEDED_ENTRIES_ANCHOR,
+            )
+
+        return updated if updated.endswith("\n") else f"{updated}\n"
+
+    @staticmethod
+    def _append_living_file_section(content: str, heading: str, anchor: str) -> str:
+        base = content.rstrip()
+        if base:
+            return f"{base}\n\n{heading}\n{anchor}\n"
+        return f"{heading}\n{anchor}\n"
+
+    @staticmethod
+    def _insert_living_file_anchor_after_heading(
+        content: str,
+        heading: str,
+        anchor: str,
+    ) -> str:
+        pattern = re.compile(
+            rf"(^[ \t]*{re.escape(heading)}[ \t]*(?:\n|$))",
+            re.MULTILINE,
+        )
+
+        def add_anchor(match: re.Match[str]) -> str:
+            matched = match.group(1)
+            if matched.endswith("\n"):
+                return f"{matched}{anchor}\n"
+            return f"{matched}\n{anchor}\n"
+
+        updated = pattern.sub(add_anchor, content, count=1)
+        if updated == content:
+            return MemoryStore._append_living_file_section(content, heading, anchor)
+        return updated
 
     def read_living(self, name: str) -> str:
         """Read a named living file: context, preferences, or environment."""
@@ -679,17 +759,57 @@ class MemoryStore:
             f"- {path.relative_to(self.workspace)}"
             for path in self.living_files.values()
         )
+        living_contents = self._build_living_file_prompt_context()
         prompt = (
             f"{template}\n\n"
             f"## Current hot memory size\n{before_size} chars\n\n"
             "## Editable cold-memory files\n"
             f"{living_paths}\n\n"
+            "## Current living file contents\n"
+            f"Each file is shown with a {LIVING_FILE_PROMPT_CHAR_LIMIT}-character cap.\n\n"
+            f"{living_contents}\n\n"
             "## Current memory/MEMORY.md\n"
             "```markdown\n"
             f"{memory}\n"
             "```"
         )
         return prompt, before_size
+
+    def _build_living_file_prompt_context(
+        self,
+        *,
+        char_limit: int = LIVING_FILE_PROMPT_CHAR_LIMIT,
+    ) -> str:
+        sections = [
+            self._format_living_file_prompt_section(path, char_limit=char_limit)
+            for path in self.living_files.values()
+        ]
+        return "\n\n".join(sections)
+
+    def _format_living_file_prompt_section(
+        self,
+        path: Path,
+        *,
+        char_limit: int,
+    ) -> str:
+        rel_path = path.relative_to(self.workspace)
+        content = self.read_file(path)
+        visible = content[:char_limit]
+        section = (
+            f"### {rel_path}\n"
+            "```markdown\n"
+            f"{visible}\n"
+            "```"
+        )
+        if len(content) <= char_limit:
+            return section
+
+        return (
+            f"{section}\n\n"
+            f"[TRUNCATED: showing first {char_limit} of {len(content)} chars from "
+            f"{rel_path}. If the visible excerpt is insufficient for deduplication "
+            f"or exact editing, call read_file on {rel_path} before editing it.]"
+        )
 
     def build_overflow_tools(self):
         """Build the restricted tool registry used by hot-memory overflow."""
